@@ -1,0 +1,630 @@
+#!/usr/bin/env bash
+# garuda-eac-manager — Reversible forward/rollback manager for CachyOS's signed EAC v2 stack on Garuda Linux (GRUB + Btrfs + dracut)
+
+set -euo pipefail
+
+BACKUP_DIR="${BACKUP_DIR:-/var/backups/eac-rollback}"
+EAC_LABEL="${EAC_LABEL:-CachyOS EAC}"
+EAC_HOOK="/etc/pacman.d/hooks/95-sync-cachyos-eac-esp.hook"
+EAC_SYNC_SCRIPT="/usr/local/sbin/sync-cachyos-eac-esp"
+CACHYOS_KEY="F3B607488DB35A47"
+CACHYOS_REPO_URL="https://mirror.cachyos.org/repo/x86_64/cachyos/"
+
+RED='\033[0;31m'
+GRN='\033[0;32m'
+YLW='\033[1;33m'
+CYN='\033[0;36m'
+NC='\033[0m'
+
+info()  { printf '%b[INFO]%b %s\n' "${CYN}" "${NC}" "$*"; }
+ok()    { printf '%b[ OK ]%b %s\n' "${GRN}" "${NC}" "$*"; }
+warn()  { printf '%b[WARN]%b %s\n' "${YLW}" "${NC}" "$*"; }
+err()   { printf '%b[ERR ]%b %s\n' "${RED}" "${NC}" "$*" >&2; }
+
+# ---------------------------------------------------------------------------
+# Auto-detect ESP, root UUID, Btrfs subvolume, and CPU vendor (overridable via env)
+# ---------------------------------------------------------------------------
+detect_system() {
+  if [[ -z "${ESP:-}" ]]; then
+    if mountpoint -q /boot/efi 2>/dev/null; then
+      ESP="/boot/efi"
+    elif mountpoint -q /efi 2>/dev/null; then
+      ESP="/efi"
+    else
+      ESP="$(bootctl --print-esp-path 2>/dev/null || echo /boot/efi)"
+    fi
+  fi
+
+  EAC_EFI_DIR="${ESP}/EFI/cachyos-eac"
+  EAC_BOOT_DIR="${ESP}/cachyos-eac"
+  EAC_LOADER_DIR="${ESP}/loader"
+
+  local esp_dev
+  esp_dev="$(findmnt -n -o SOURCE "${ESP}" 2>/dev/null || true)"
+  if [[ -n "${esp_dev}" ]]; then
+    if [[ -z "${ESP_DISK:-}" ]]; then
+      local pkname
+      pkname="$(lsblk -no PKNAME "${esp_dev}" 2>/dev/null | head -n1 || true)"
+      [[ -n "${pkname}" ]] && ESP_DISK="/dev/${pkname}"
+    fi
+    if [[ -z "${ESP_PART:-}" ]]; then
+      ESP_PART="$(lsblk -no PARTN "${esp_dev}" 2>/dev/null | head -n1 || true)"
+    fi
+  fi
+
+  if [[ -z "${ROOT_UUID:-}" ]]; then
+    local root_dev
+    root_dev="$(findmnt -n -o SOURCE / 2>/dev/null | sed 's/\[.*\]//' || true)"
+    [[ -n "${root_dev}" ]] && ROOT_UUID="$(lsblk -no UUID "${root_dev}" 2>/dev/null | head -n1 || true)"
+  fi
+
+  if [[ -z "${ROOT_SUBVOL:-}" ]]; then
+    local opts
+    opts="$(findmnt -n -o OPTIONS / 2>/dev/null || true)"
+    if [[ "${opts}" =~ subvol=/([^,]+) ]]; then
+      ROOT_SUBVOL="${BASH_REMATCH[1]}"
+    elif [[ "${opts}" =~ subvol=([^,]+) ]]; then
+      ROOT_SUBVOL="${BASH_REMATCH[1]}"
+    else
+      ROOT_SUBVOL=""
+    fi
+  fi
+
+  if grep -qi "AuthenticAMD" /proc/cpuinfo 2>/dev/null; then
+    CPU_VENDOR="amd"
+    UCODE_IMG="amd-ucode.img"
+  else
+    CPU_VENDOR="intel"
+    UCODE_IMG="intel-ucode.img"
+  fi
+}
+
+ensure_local_bin_link() {
+  # Only link for non-root invocations so sudo doesn't link into /root/.local/bin
+  [[ ${EUID} -ne 0 && -n "${HOME:-}" ]] || return 0
+  local script_path target_dir target_link
+  script_path="$(readlink -f "${BASH_SOURCE[0]}")"
+  target_dir="${HOME}/.local/bin"
+  target_link="${target_dir}/garuda-eac-manager"
+
+  if [[ "$(readlink -f "${target_link}" 2>/dev/null || true)" != "${script_path}" ]]; then
+    mkdir -p "${target_dir}"
+    ln -sf "${script_path}" "${target_link}"
+    info "Linked ${target_link} -> ${script_path}"
+  fi
+}
+
+need_root() {
+  if [[ ${EUID} -ne 0 ]]; then
+    exec sudo --preserve-env=BACKUP_DIR,ESP,ESP_DISK,ESP_PART,ROOT_UUID,ROOT_SUBVOL,EAC_LABEL -- "$0" "$@"
+  fi
+}
+
+require_backup() {
+  if [[ ! -f "${BACKUP_DIR}/boot-efi.tar.gz" || ! -f "${BACKUP_DIR}/pacman.conf" ]]; then
+    err "Phase 0 backup not found in ${BACKUP_DIR}. Run 'garuda-eac-manager backup' first!"
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Phase 0: Backup
+# ---------------------------------------------------------------------------
+cmd_backup() {
+  need_root backup "$@"
+  local force="${1:-}"
+  mkdir -p "${BACKUP_DIR}"
+
+  if [[ -f "${BACKUP_DIR}/boot-efi.tar.gz" && "${force}" != "--force" ]]; then
+    warn "Pristine backup already exists in ${BACKUP_DIR} (pass --force to overwrite)."
+  else
+    info "Backing up ${ESP} -> ${BACKUP_DIR}/boot-efi.tar.gz"
+    tar -czf "${BACKUP_DIR}/boot-efi.tar.gz" -C "${ESP}" .
+    cp -a /etc/pacman.conf "${BACKUP_DIR}/pacman.conf"
+    [[ -f /etc/default/grub ]] && cp -a /etc/default/grub "${BACKUP_DIR}/grub"
+    efibootmgr -v > "${BACKUP_DIR}/efibootmgr.txt"
+    ok "Saved ESP, pacman.conf, grub, and efibootmgr backups to ${BACKUP_DIR}"
+  fi
+
+  if command -v snapper >/dev/null 2>&1; then
+    local snap_id
+    snap_id=$(snapper -c root create -p -d "pre-cachyos-eac $(date +%F_%H%M)")
+    echo "${snap_id}" >> "${BACKUP_DIR}/snapper-snapshots.txt"
+    ok "Created Snapper root snapshot #${snap_id}"
+  else
+    warn "snapper not found; skipping Btrfs snapshot."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Preflight (read-only)
+# ---------------------------------------------------------------------------
+cmd_preflight() {
+  echo "=== Garuda -> CachyOS EAC v2 Preflight ==="
+  local bios_ver bios_date
+  bios_ver=$(cat /sys/class/dmi/id/bios_version 2>/dev/null || echo "unknown")
+  bios_date=$(cat /sys/class/dmi/id/bios_date 2>/dev/null || echo "unknown")
+  info "BIOS: ${bios_ver} (${bios_date})"
+  info "Detected: ESP=${ESP} (${ESP_DISK:-?} part ${ESP_PART:-?}), ROOT_UUID=${ROOT_UUID:-?}, SUBVOL=${ROOT_SUBVOL:-none}, CPU=${CPU_VENDOR}"
+
+  if [[ -d /sys/firmware/efi ]]; then
+    ok "UEFI mode active"
+  else
+    err "Not booted in UEFI mode!"
+  fi
+
+  if [[ -c /dev/tpmrm0 ]]; then
+    ok "TPM 2.0 device present (/dev/tpmrm0)"
+  else
+    warn "TPM 2.0 NOT detected (/dev/tpmrm0 missing) — enable fTPM / PTT in BIOS"
+  fi
+
+  if [[ -d /sys/kernel/iommu_groups ]] && [[ -n "$(ls -A /sys/kernel/iommu_groups 2>/dev/null)" ]]; then
+    ok "IOMMU groups active"
+  else
+    warn "IOMMU groups not active — enable IOMMU (AMD-Vi / VT-d) in BIOS"
+  fi
+
+  local setup_var
+  setup_var=$(ls /sys/firmware/efi/efivars/SetupMode-* 2>/dev/null | head -n1 || true)
+  if [[ -n "${setup_var}" ]]; then
+    local val
+    val=$(od -An -t u1 -j 4 -N 1 "${setup_var}" 2>/dev/null | tr -d ' ')
+    if [[ "${val}" == "1" ]]; then
+      ok "UEFI Secure Boot Setup Mode: ENABLED (ready for key enrollment)"
+    else
+      warn "UEFI Secure Boot Setup Mode: DISABLED (clear keys in BIOS before Phase 3)"
+    fi
+  fi
+
+  local sb_var
+  sb_var=$(ls /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null | head -n1 || true)
+  if [[ -n "${sb_var}" ]]; then
+    local val
+    val=$(od -An -t u1 -j 4 -N 1 "${sb_var}" 2>/dev/null | tr -d ' ')
+    if [[ "${val}" == "1" ]]; then
+      info "Secure Boot: ENABLED"
+    else
+      info "Secure Boot: DISABLED"
+    fi
+  fi
+
+  local avail_mb
+  avail_mb=$(df -m --output=avail "${ESP}" | tail -n1 | tr -d ' ')
+  if (( avail_mb >= 150 )); then
+    ok "ESP (${ESP}) free space: ${avail_mb} MiB (need ~100 MiB for EAC kernel + initramfs)"
+  else
+    err "ESP (${ESP}) free space is only ${avail_mb} MiB — too tight!"
+  fi
+
+  if [[ -f "${BACKUP_DIR}/boot-efi.tar.gz" ]]; then
+    ok "Phase 0 backup present (${BACKUP_DIR})"
+  else
+    warn "Phase 0 backup NOT yet taken — run 'garuda-eac-manager backup'"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Phase 2: Repo + Packages (Forward & Rollback)
+# ---------------------------------------------------------------------------
+cmd_install_repo() {
+  need_root install-repo "$@"
+  require_backup
+
+  info "Importing and locally signing CachyOS GPG key (${CACHYOS_KEY})..."
+  pacman-key --recv-keys "${CACHYOS_KEY}" --keyserver keyserver.ubuntu.com
+  pacman-key --lsign-key "${CACHYOS_KEY}"
+
+  info "Resolving latest cachyos-keyring and cachyos-mirrorlist packages..."
+  local index keyring_pkg mirror_pkg
+  index=$(curl -fsSL "${CACHYOS_REPO_URL}")
+  keyring_pkg=$(echo "${index}" | grep -oE 'href="cachyos-keyring-[^"]+\.pkg\.tar\.zst"' | sed 's/href="//;s/"$//' | sort -V | tail -n1)
+  mirror_pkg=$(echo "${index}"  | grep -oE 'href="cachyos-mirrorlist-[^"]+\.pkg\.tar\.zst"' | sed 's/href="//;s/"$//' | sort -V | tail -n1)
+
+  if [[ -z "${keyring_pkg}" || -z "${mirror_pkg}" ]]; then
+    err "Could not find cachyos-keyring or cachyos-mirrorlist at ${CACHYOS_REPO_URL}"
+    exit 1
+  fi
+
+  pacman -U --needed --noconfirm "${CACHYOS_REPO_URL}${keyring_pkg}" "${CACHYOS_REPO_URL}${mirror_pkg}"
+
+  if ! grep -qE '^\[cachyos\]' /etc/pacman.conf; then
+    info "Appending [cachyos] at the BOTTOM of /etc/pacman.conf (will not override Garuda/Arch packages)..."
+    cat <<'EOF' >> /etc/pacman.conf
+
+# Added by garuda-eac-manager (kept at bottom so Garuda/Arch packages take precedence)
+[cachyos]
+Include = /etc/pacman.d/cachyos-mirrorlist
+EOF
+  else
+    ok "[cachyos] repo already present in /etc/pacman.conf"
+  fi
+
+  info "Syncing package databases and installing EAC stack..."
+  pacman -Sy --noconfirm
+  pacman -S --needed sbctl linux-cachyos-eac systemd-boot-cachyos-signed cachyos-eac-signing-key
+
+  ok "Phase 2 complete: packages installed."
+}
+
+cmd_rollback_repo() {
+  need_root rollback-repo "$@"
+  local pkgs=(linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linux-cachyos-eac systemd-boot-cachyos-signed cachyos-eac-signing-key sbctl cachyos-mirrorlist cachyos-keyring)
+  local to_remove=()
+  for p in "${pkgs[@]}"; do
+    if pacman -Q "$p" >/dev/null 2>&1; then
+      to_remove+=("$p")
+    fi
+  done
+
+  if (( ${#to_remove[@]} > 0 )); then
+    info "Removing packages: ${to_remove[*]}"
+    pacman -Rns --noconfirm "${to_remove[@]}"
+  else
+    info "No EAC/CachyOS packages currently installed."
+  fi
+
+  if [[ -f "${BACKUP_DIR}/pacman.conf" ]]; then
+    info "Restoring /etc/pacman.conf from backup..."
+    cp -a "${BACKUP_DIR}/pacman.conf" /etc/pacman.conf
+    pacman -Sy --noconfirm
+  else
+    warn "${BACKUP_DIR}/pacman.conf not found; manually remove [cachyos] from /etc/pacman.conf."
+  fi
+
+  ok "Phase 2 rolled back."
+}
+
+# ---------------------------------------------------------------------------
+# Phase 3: Secure Boot Keys & GRUB Signing (Forward & Rollback)
+# ---------------------------------------------------------------------------
+cmd_setup_sb() {
+  need_root setup-sb "$@"
+  require_backup
+
+  if ! command -v sbctl >/dev/null 2>&1; then
+    err "sbctl is not installed. Run 'garuda-eac-manager install-repo' first."
+    exit 1
+  fi
+
+  if [[ ! -f /var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der ]]; then
+    err "CachyOS EAC CA cert (/var/lib/sbctl/keys/custom/db/cachyos-eac-ca.der) missing! Reinstall cachyos-eac-signing-key."
+    exit 1
+  fi
+
+  info "Checking sbctl status..."
+  sbctl status || true
+  if ! sbctl status | grep -qi "Setup Mode:.*Enabled"; then
+    err "UEFI is NOT in Setup Mode! Enter BIOS -> Secure Boot -> Custom -> Delete all Secure Boot variables, then re-run."
+    exit 1
+  fi
+
+  if [[ ! -d /var/lib/sbctl/keys/db ]]; then
+    info "Creating personal sbctl keys..."
+    sbctl create-keys
+  else
+    ok "sbctl keys already exist."
+  fi
+
+  info "Enrolling your keys + Microsoft keys (-m) + CachyOS EAC CA cert into UEFI..."
+  if sbctl enroll-keys --help 2>&1 | grep -q -- '--custom'; then
+    sbctl enroll-keys -m --custom
+  else
+    sbctl enroll-keys -m
+  fi
+
+  info "Verifying CachyOS EAC CA cert is enrolled in db..."
+  if sbctl list-enrolled-keys 2>/dev/null | grep -qi "CachyOS"; then
+    ok "CachyOS EAC CA confirmed in UEFI db!"
+  else
+    warn "Could not confirm 'CachyOS' string in 'sbctl list-enrolled-keys' — please inspect output above!"
+  fi
+
+  info "Reinstalling Garuda GRUB with baked-in Secure Boot modules and --disable-shim-lock..."
+  local grub_mods="all_video boot btrfs cat configfile echo efi_gop efifwsetup fat font gfxmenu gfxterm gfxterm_background gzio halt help linux loadenv loopback ls normal part_gpt part_msdos png probe reboot regexp search search_fs_file search_fs_uuid search_label sleep test tpm true zstd"
+  grub-install --target=x86_64-efi --efi-directory="${ESP}" --bootloader-id=Garuda --modules="${grub_mods}" --disable-shim-lock
+  if [[ -f "${ESP}/EFI/Garuda/grubx64.efi" ]]; then
+    mkdir -p "${ESP}/EFI/boot"
+    cp -f "${ESP}/EFI/Garuda/grubx64.efi" "${ESP}/EFI/boot/bootx64.efi"
+  fi
+
+  info "Signing Garuda GRUB and Garuda kernels (explicitly SKIPPING vmlinuz-linux-cachyos-eac)..."
+  sbctl sign -s "${ESP}/EFI/Garuda/grubx64.efi"
+  if [[ -f "${ESP}/EFI/boot/bootx64.efi" ]]; then
+    sbctl sign -s "${ESP}/EFI/boot/bootx64.efi"
+  fi
+
+  for k in /boot/vmlinuz-linux*; do
+    [[ -f "$k" ]] || continue
+    if [[ "$(basename "$k")" == "vmlinuz-linux-cachyos-eac" ]]; then
+      info "Skipping $k (must retain CachyOS EAC signature!)"
+      continue
+    fi
+    sbctl sign -s "$k"
+  done
+
+  info "Running sbctl verify:"
+  sbctl verify || true
+  ok "Phase 3 complete! Keep Secure Boot DISABLED until Phase 4 test boot succeeds."
+}
+
+cmd_rollback_sb() {
+  need_root rollback-sb "$@"
+  if [[ -f "${BACKUP_DIR}/boot-efi.tar.gz" ]]; then
+    info "Restoring original Garuda GRUB EFI binaries from Phase 0 backup..."
+    tar -xzf "${BACKUP_DIR}/boot-efi.tar.gz" -C "${ESP}" ./EFI/Garuda/grubx64.efi ./EFI/boot/bootx64.efi 2>/dev/null || \
+    tar -xzf "${BACKUP_DIR}/boot-efi.tar.gz" -C "${ESP}" EFI/Garuda/grubx64.efi EFI/boot/bootx64.efi 2>/dev/null || \
+    warn "Could not selectively extract GRUB EFI binaries; inspect ${BACKUP_DIR}/boot-efi.tar.gz"
+  fi
+
+  if [[ -d /var/lib/sbctl ]]; then
+    info "Removing /var/lib/sbctl signing database..."
+    rm -f /var/lib/sbctl/files.json
+  fi
+
+  warn "To finish reverting Secure Boot firmware keys: enter BIOS -> Secure Boot -> Key Management -> Restore Factory Keys (and leave Secure Boot Disabled)."
+  ok "Phase 3 OS-side changes rolled back."
+}
+
+# ---------------------------------------------------------------------------
+# Phase 4: Signed systemd-boot & Dedicated EAC Boot Entry (Forward & Rollback)
+# ---------------------------------------------------------------------------
+sync_eac_files_to_esp() {
+  local vmlinuz="/boot/vmlinuz-linux-cachyos-eac"
+  local initrd="/boot/initramfs-linux-cachyos-eac.img"
+  local ucode="/boot/${UCODE_IMG}"
+
+  if [[ ! -f "${vmlinuz}" || ! -f "${initrd}" ]]; then
+    err "Missing ${vmlinuz} or ${initrd}. Ensure linux-cachyos-eac is installed and dracut/mkinitcpio ran."
+    exit 1
+  fi
+
+  mkdir -p "${EAC_BOOT_DIR}"
+  cp -f "${vmlinuz}" "${EAC_BOOT_DIR}/vmlinuz-linux-cachyos-eac"
+  cp -f "${initrd}"  "${EAC_BOOT_DIR}/initramfs-linux-cachyos-eac.img"
+  if [[ -f "${ucode}" ]]; then
+    cp -f "${ucode}" "${EAC_BOOT_DIR}/${UCODE_IMG}"
+  fi
+  sync
+
+  local avail_mb
+  avail_mb=$(df -m --output=avail "${ESP}" | tail -n1 | tr -d ' ')
+  ok "Synced EAC kernel + initramfs to ${EAC_BOOT_DIR} (ESP free: ${avail_mb} MiB)"
+}
+
+cmd_setup_boot() {
+  need_root setup-boot "$@"
+  require_backup
+
+  if [[ -z "${ESP_DISK:-}" || -z "${ESP_PART:-}" || -z "${ROOT_UUID:-}" ]]; then
+    err "Could not auto-detect ESP_DISK (${ESP_DISK:-}), ESP_PART (${ESP_PART:-}), or ROOT_UUID (${ROOT_UUID:-}). Pass them as env vars."
+    exit 1
+  fi
+
+  local sdboot_src="/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed"
+  if [[ ! -f "${sdboot_src}" ]]; then
+    err "${sdboot_src} not found. Run 'garuda-eac-manager install-repo' first."
+    exit 1
+  fi
+
+  info "Installing CachyOS-signed systemd-boot into ${EAC_EFI_DIR}..."
+  mkdir -p "${EAC_EFI_DIR}" "${EAC_LOADER_DIR}/entries"
+  install -m0644 "${sdboot_src}" "${EAC_EFI_DIR}/systemd-bootx64.efi"
+
+  info "Copying EAC kernel, single non-fallback initramfs, and ${UCODE_IMG} to ${EAC_BOOT_DIR}..."
+  sync_eac_files_to_esp
+
+  info "Writing ${EAC_LOADER_DIR}/loader.conf..."
+  cat <<'EOF' > "${EAC_LOADER_DIR}/loader.conf"
+default cachyos-eac.conf
+timeout 3
+console-mode auto
+editor no
+EOF
+
+  local rootflags_opt=""
+  [[ -n "${ROOT_SUBVOL}" ]] && rootflags_opt="rootflags=subvol=${ROOT_SUBVOL} "
+  local ucode_line=""
+  [[ -f "${EAC_BOOT_DIR}/${UCODE_IMG}" ]] && ucode_line="initrd  /cachyos-eac/${UCODE_IMG}"
+
+  info "Writing ${EAC_LOADER_DIR}/entries/cachyos-eac.conf..."
+  cat <<EOF > "${EAC_LOADER_DIR}/entries/cachyos-eac.conf"
+title   CachyOS EAC (Garuda)
+linux   /cachyos-eac/vmlinuz-linux-cachyos-eac
+${ucode_line}
+initrd  /cachyos-eac/initramfs-linux-cachyos-eac.img
+options root=UUID=${ROOT_UUID} rw ${rootflags_opt}amd_iommu=on intel_iommu=on iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1 lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf module.sig_enforce=1 quiet loglevel=3
+EOF
+
+  info "Installing pacman hook (${EAC_HOOK}) so future linux-cachyos-eac updates auto-sync to ESP..."
+  mkdir -p /usr/local/sbin /etc/pacman.d/hooks
+  cat <<EOF > "${EAC_SYNC_SCRIPT}"
+#!/usr/bin/env bash
+set -euo pipefail
+EAC_BOOT_DIR="${EAC_BOOT_DIR}"
+[[ -d "\${EAC_BOOT_DIR}" ]] || exit 0
+[[ -f /boot/vmlinuz-linux-cachyos-eac && -f /boot/initramfs-linux-cachyos-eac.img ]] || exit 0
+cp -f /boot/vmlinuz-linux-cachyos-eac "\${EAC_BOOT_DIR}/vmlinuz-linux-cachyos-eac"
+cp -f /boot/initramfs-linux-cachyos-eac.img "\${EAC_BOOT_DIR}/initramfs-linux-cachyos-eac.img"
+[[ -f /boot/${UCODE_IMG} ]] && cp -f /boot/${UCODE_IMG} "\${EAC_BOOT_DIR}/${UCODE_IMG}"
+echo "Synced linux-cachyos-eac kernel & initramfs to \${EAC_BOOT_DIR}"
+EOF
+  chmod 0755 "${EAC_SYNC_SCRIPT}"
+
+  cat <<EOF > "${EAC_HOOK}"
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Target = linux-cachyos-eac
+Target = ${CPU_VENDOR}-ucode
+
+[Action]
+Description = Syncing linux-cachyos-eac kernel and initramfs to ${EAC_BOOT_DIR}
+When = PostTransaction
+Exec = ${EAC_SYNC_SCRIPT}
+EOF
+
+  local orig_order
+  orig_order=$(efibootmgr | awk -F': ' '/^BootOrder:/ {print $2}')
+
+  if efibootmgr | grep -q "${EAC_LABEL}"; then
+    ok "UEFI boot entry '${EAC_LABEL}' already exists."
+  else
+    info "Creating secondary UEFI boot entry '${EAC_LABEL}'..."
+    efibootmgr --create --disk "${ESP_DISK}" --part "${ESP_PART}" \
+      --label "${EAC_LABEL}" --loader '\EFI\cachyos-eac\systemd-bootx64.efi' >/dev/null
+    if [[ -n "${orig_order}" ]]; then
+      local eac_id
+      eac_id=$(efibootmgr | awk -v lbl="${EAC_LABEL}" '$0 ~ lbl {sub(/^Boot/,"",$1); sub(/\*$/,"",$1); print $1; exit}')
+      efibootmgr -o "${orig_order},${eac_id}" >/dev/null
+    fi
+    ok "Added '${EAC_LABEL}' as secondary UEFI entry (Garuda remains default)."
+  fi
+
+  efibootmgr
+  ok "Phase 4 complete! Test boot once BEFORE enabling Secure Boot with: garuda-eac-manager boot-eac"
+}
+
+cmd_rollback_boot() {
+  need_root rollback-boot "$@"
+  local ids
+  ids=$(efibootmgr | awk -v lbl="${EAC_LABEL}" '$0 ~ lbl {sub(/^Boot/,"",$1); sub(/\*$/,"",$1); print $1}')
+  for id in ${ids}; do
+    info "Removing UEFI boot entry Boot${id} (${EAC_LABEL})..."
+    efibootmgr -b "${id}" -B >/dev/null
+  done
+
+  rm -rf "${EAC_EFI_DIR}" "${EAC_BOOT_DIR}" "${EAC_LOADER_DIR}"
+  rm -f "${EAC_HOOK}" "${EAC_SYNC_SCRIPT}"
+  ok "Phase 4 rolled back (Garuda GRUB entry untouched)."
+}
+
+# ---------------------------------------------------------------------------
+# One-shot Boot into EAC
+# ---------------------------------------------------------------------------
+cmd_boot_eac() {
+  need_root boot-eac "$@"
+  local eac_id
+  eac_id=$(efibootmgr | awk -v lbl="${EAC_LABEL}" '$0 ~ lbl {sub(/^Boot/,"",$1); sub(/\*$/,"",$1); print $1; exit}')
+  if [[ -z "${eac_id}" ]]; then
+    err "UEFI boot entry '${EAC_LABEL}' not found. Run 'garuda-eac-manager setup-boot' first."
+    exit 1
+  fi
+
+  efibootmgr --bootnext "${eac_id}" >/dev/null
+  ok "Set BootNext -> Boot${eac_id} (${EAC_LABEL}). Normal reboots afterward will still boot Garuda."
+
+  if [[ "${1:-}" == "--reboot" ]]; then
+    info "Rebooting now..."
+    systemctl reboot
+  else
+    info "Run 'systemctl reboot' when ready to boot into ${EAC_LABEL}."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Verify
+# ---------------------------------------------------------------------------
+cmd_verify() {
+  echo "=== EAC v2 Verification ==="
+  info "Kernel: $(uname -r)"
+  local bios_ver bios_date
+  bios_ver=$(cat /sys/class/dmi/id/bios_version 2>/dev/null || echo "unknown")
+  bios_date=$(cat /sys/class/dmi/id/bios_date 2>/dev/null || echo "unknown")
+  info "BIOS:   ${bios_ver} (${bios_date})"
+  info "Cmdline: $(cat /proc/cmdline)"
+
+  if [[ -f /sys/kernel/security/lockdown ]]; then
+    info "Lockdown: $(cat /sys/kernel/security/lockdown)"
+  fi
+
+  if [[ -f /proc/sys/kernel/kexec_load_disabled ]]; then
+    local kexec_val
+    kexec_val=$(cat /proc/sys/kernel/kexec_load_disabled)
+    if [[ "${kexec_val}" == "1" ]]; then
+      ok "kexec disabled (kexec_load_disabled=1)"
+    else
+      warn "kexec NOT disabled (kexec_load_disabled=${kexec_val})"
+    fi
+  fi
+
+  if [[ -c /dev/tpmrm0 ]]; then
+    ok "TPM 2.0 active (/dev/tpmrm0)"
+  else
+    err "TPM 2.0 NOT active"
+  fi
+
+  if [[ -d /sys/kernel/iommu_groups ]] && [[ -n "$(ls -A /sys/kernel/iommu_groups 2>/dev/null)" ]]; then
+    ok "IOMMU active"
+  else
+    err "IOMMU NOT active"
+  fi
+
+  echo "--- bootctl status (summary) ---"
+  bootctl status 2>/dev/null | grep -E "Secure Boot|TPM2 Support|Measured|Product:" || true
+
+  if command -v sbctl >/dev/null 2>&1; then
+    echo "--- sbctl status ---"
+    sbctl status 2>/dev/null || true
+  fi
+
+  echo "--- ESP usage ---"
+  df -h "${ESP}"
+}
+
+# ---------------------------------------------------------------------------
+# Full Rollback (Phases 4 -> 3 -> 2)
+# ---------------------------------------------------------------------------
+cmd_rollback_all() {
+  need_root rollback-all "$@"
+  warn "Rolling back Phases 4 -> 3 -> 2..."
+  cmd_rollback_boot
+  cmd_rollback_sb
+  cmd_rollback_repo
+  echo ""
+  ok "All OS-side EAC changes have been rolled back."
+  if [[ -f "${BACKUP_DIR}/snapper-snapshots.txt" ]]; then
+    info "Phase 0 Snapper snapshot(s) recorded in ${BACKUP_DIR}/snapper-snapshots.txt:"
+    cat "${BACKUP_DIR}/snapper-snapshots.txt"
+  fi
+  warn "Final optional firmware step: in BIOS -> Secure Boot -> Key Management -> Restore Factory Keys (keep Secure Boot Disabled)."
+}
+
+usage() {
+  cat <<'EOF'
+Usage: garuda-eac-manager <command>
+
+Commands:
+  preflight       Read-only check of BIOS, TPM 2.0, IOMMU, Setup Mode, ESP space, backup
+  backup          Phase 0: Snapper snapshot + ESP, pacman.conf, grub, efibootmgr backup
+  install-repo    Phase 2: Add [cachyos] at bottom of pacman.conf & install EAC packages
+  rollback-repo   Undo Phase 2
+  setup-sb        Phase 3: Create/enroll sbctl + MS + CachyOS EAC keys, reinstall & sign GRUB
+  rollback-sb     Undo Phase 3 (restores original GRUB EFI binaries from backup)
+  setup-boot      Phase 4: Install signed systemd-boot + EAC entry + ESP sync pacman hook
+  rollback-boot   Undo Phase 4
+  boot-eac        Set one-shot UEFI BootNext to 'CachyOS EAC' (pass --reboot to reboot now)
+  verify          Check kernel, Secure Boot, TPM 2.0, lockdown, IOMMU, ESP usage
+  rollback-all    Cleanly unwind Phases 4 -> 3 -> 2 back to Phase 0 backup
+EOF
+}
+
+detect_system
+ensure_local_bin_link
+
+case "${1:-help}" in
+  preflight)     cmd_preflight ;;
+  backup)        shift; cmd_backup "$@" ;;
+  install-repo)  shift; cmd_install_repo "$@" ;;
+  rollback-repo) shift; cmd_rollback_repo "$@" ;;
+  setup-sb)      shift; cmd_setup_sb "$@" ;;
+  rollback-sb)   shift; cmd_rollback_sb "$@" ;;
+  setup-boot)    shift; cmd_setup_boot "$@" ;;
+  rollback-boot) shift; cmd_rollback_boot "$@" ;;
+  boot-eac)      shift; cmd_boot_eac "$@" ;;
+  verify)        cmd_verify ;;
+  rollback-all)  shift; cmd_rollback_all "$@" ;;
+  -h|--help|help) usage ;;
+  *) err "Unknown command: $1"; usage; exit 1 ;;
+esac
